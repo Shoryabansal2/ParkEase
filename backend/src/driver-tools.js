@@ -25,7 +25,7 @@ export async function notificationFeed(store, user, now = Date.now()) {
       if (remaining > 0 && remaining <= 1800000) add(`departure:${b.id}:${b.endAt}`, 'reminder', 'Your parking ends soon', `${name} · Departure ${when(b.endAt)} IST. Extend your booking if you need more time.`, new Date(Date.parse(b.endAt) - 1800000).toISOString(), extra);
       if (remaining <= 0) add(`overdue:${b.id}:${b.endAt}`, 'reminder', 'Reserved departure has passed', `${name} · Bay ${bay}. Contact the parking operator to arrange departure.`, b.endAt, extra);
     }
-    for (const payment of payments.filter(p => p.bookingId === b.id && p.purpose === 'EXTENSION' && p.status !== 'SIMULATED_VOIDED')) add(`extension:${payment.id}`, 'extension', 'Parking time extended', `${name} · Additional parking time payment of ₹${Number(payment.amount).toFixed(2)} recorded.`, payment.createdAt, extra);
+    for (const payment of payments.filter(p => p.bookingId === b.id && p.purpose === 'EXTENSION' && ['SIMULATED_PAID', 'RAZORPAY_PAID'].includes(p.status))) add(`extension:${payment.id}`, 'extension', 'Parking time extended', `${name} · Additional parking time payment of ₹${Number(payment.amount).toFixed(2)} recorded.`, payment.createdAt, extra);
   }
   for (const [tier, expiresAt, plan, href] of [[user.membershipTier, user.membershipExpiresAt, 'Premium VIP', '/membership'], [user.operatorTier, user.operatorExpiresAt, 'Operator Pro', '/operator/pro']]) {
     if (!expiresAt || !['PREMIUM', 'PRO'].includes(tier)) continue;
@@ -33,7 +33,7 @@ export async function notificationFeed(store, user, now = Date.now()) {
     if (remaining <= 0) add(`expired:${plan}:${expiresAt}`, 'membership', `${plan} has expired`, 'Your standard features remain available. Renew to regain membership benefits.', expiresAt, { href });
     else if (remaining <= 3 * 86400000) add(`expiring:${plan}:${expiresAt}`, 'membership', `${plan} expires soon`, `Membership ends ${when(expiresAt)} IST. There is no automatic renewal.`, new Date(Date.parse(expiresAt) - 3 * 86400000).toISOString(), { href });
   }
-  for (const payment of payments.filter(p => p.userId === user.id && ['MEMBERSHIP', 'OPERATOR_PRO'].includes(p.purpose) && p.status === 'SIMULATED_PAID')) add(`membership:${payment.id}`, 'membership', `${payment.purpose === 'OPERATOR_PRO' ? 'Operator Pro' : 'Premium VIP'} payment confirmed`, `₹${Number(payment.amount).toFixed(2)} membership payment recorded.`, payment.createdAt, { href: payment.purpose === 'OPERATOR_PRO' ? '/operator/pro' : '/membership' });
+  for (const payment of payments.filter(p => p.userId === user.id && ['MEMBERSHIP', 'OPERATOR_PRO'].includes(p.purpose) && ['SIMULATED_PAID', 'RAZORPAY_PAID'].includes(p.status))) add(`membership:${payment.id}`, 'membership', `${payment.purpose === 'OPERATOR_PRO' ? 'Operator Pro' : 'Premium VIP'} payment confirmed`, `₹${Number(payment.amount).toFixed(2)} membership payment recorded.`, payment.createdAt, { href: payment.purpose === 'OPERATOR_PRO' ? '/operator/pro' : '/membership' });
   if (user.role === 'ADMIN') {
     for (const t of tickets.filter(t => t.status === 'OPEN')) add(`support:${t.id}`, 'support', 'Support request received', t.subject, t.createdAt, { href: '/admin' });
   }

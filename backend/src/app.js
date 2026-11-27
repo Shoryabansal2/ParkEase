@@ -1,3 +1,5 @@
+import { checkoutRoutes } from './razorpay.js';
+import { operatorMembership, OPERATOR_PRO_PRICE } from './operator-policy.js';
 import express from 'express';
 import cors from 'cors';
 import bcrypt from 'bcryptjs';
@@ -24,7 +26,7 @@ function parseWindow(input) {
   if (hours < 0.25 || hours > 24) fail(400, 'Choose a parking duration between 15 minutes and 24 hours.');
   return { startAt, endAt, hours };
 }
-export function createApp(store, { secret, demoMode = true, photoDirectory = defaultPhotoDirectory } = {}) {
+export function createApp(store, { secret, demoMode = true, gateway = null, photoDirectory = defaultPhotoDirectory } = {}) {
   if (!secret) throw new Error('JWT secret is required.');
   const app = express();
   app.disable('x-powered-by');
@@ -53,8 +55,13 @@ export function createApp(store, { secret, demoMode = true, photoDirectory = def
     const [facilities, slots, users, payments] = await Promise.all([store.all('facilities'), store.all('slots'), store.all('users'), store.all('payments')]);
     return bookings.map(b => ({ ...b, payments: payments.filter(p => p.bookingId === b.id).map(({ userId, bookingId, ...p }) => p), membershipTier: b.membershipTier || 'STANDARD', baseTotal: Number(b.baseTotal ?? b.total), discountAmount: Number(b.discountAmount || 0), cancellationDeadline: cancellationDeadline(b), accessPass: b.membershipTier === 'PREMIUM' ? 'EXPRESS' : 'STANDARD', facility: facilities.find(f => f.id === b.facilityId), slot: slots.find(s => s.id === b.slotId), driverName: users.find(u => u.id === b.userId)?.name }));
   };
+  const checkout = checkoutRoutes(store, gateway, { hydrate, membershipResult(user, purpose) {
+    if (purpose === 'OPERATOR_PRO') return { user: publicUser(user), membership: operatorMembership(user), payment: 'RAZORPAY', price: OPERATOR_PRO_PRICE };
+    return { user: publicUser(user), payment: 'RAZORPAY', price: VIP_MONTHLY_PRICE, billingPeriod: 'MONTH', autoRenew: false };
+  } });
+  app.get('/api/payments/config', (req, res) => res.json({ provider: gateway ? 'razorpay' : 'demo', ready: gateway?.ready ?? true }));
   const viewer = async req => { try { const token = jwt.verify((req.headers.authorization || '').replace(/^Bearer /, ''), secret); const u = await store.get('users', token.sub); return u?.status !== 'SUSPENDED' && (token.version || 0) === (u?.sessionVersion || 0) ? u : null; } catch { return null; } };
-  app.get('/api/health', (req, res) => res.json({ status: 'ok', storage: store.driver, demoMode, payments: 'simulated' }));
+  app.get('/api/health', (req, res) => res.json({ status: 'ok', storage: store.driver, demoMode, payments: gateway ? 'razorpay' : 'simulated' }));
   app.post('/api/auth/demo', async (req, res) => {
     if (!demoMode) fail(404, 'Demo sign-in is disabled.');
     const role = z.enum(['DRIVER', 'OPERATOR', 'ADMIN']).parse(req.body.role);
@@ -79,16 +86,16 @@ export function createApp(store, { secret, demoMode = true, photoDirectory = def
     res.json(session(u));
   });
   app.get('/api/auth/me', auth(), (req, res) => res.json(publicUser(req.user)));
-  app.post('/api/membership/activate', auth('DRIVER'), async (req, res) => {
-    if (!demoMode) fail(403, 'Membership checkout is available only in the college demo until a payment provider is configured.');
+  app.post('/api/membership/activate', auth('DRIVER'), checkout.guard, async (req, res) => {
+    if (!demoMode && !gateway) fail(403, 'Membership checkout is available only in the college demo until a payment provider is configured.');
     const payment = paymentSchema.parse(req.body.payment);
     const user = await store.transaction({ table: 'users', id: req.user.id }, async tx => {
       const current = await tx.get('users', req.user.id);
       if (membership(current).tier === 'PREMIUM') fail(409, 'Your Premium VIP membership is already active.');
-      await recordPayment(tx, { payment, userId: current.id, purpose: 'MEMBERSHIP', amount: VIP_MONTHLY_PRICE });
+      await recordPayment(tx, { req, payment, userId: current.id, purpose: 'MEMBERSHIP', amount: VIP_MONTHLY_PRICE });
       return tx.update('users', current.id, { membershipTier: 'PREMIUM', membershipExpiresAt: nextBillingMonth() });
     });
-    res.json({ user: publicUser(user), payment: 'SIMULATED', price: VIP_MONTHLY_PRICE, billingPeriod: 'MONTH', autoRenew: false });
+    res.json({ user: publicUser(user), payment: gateway ? 'RAZORPAY' : 'SIMULATED', price: VIP_MONTHLY_PRICE, billingPeriod: 'MONTH', autoRenew: false });
   });
   app.get('/api/membership', auth('DRIVER'), async (req, res) => {
     const benefits = membership(req.user);
@@ -161,7 +168,7 @@ export function createApp(store, { secret, demoMode = true, photoDirectory = def
     const bookings = await store.all('bookings');
     res.json((await store.all('slots')).filter(s => !s.retired && s.facilityId === f.id && s.vehicleType === (req.query.vehicleType || 'CAR')).map(s => ({ ...s, priority: priorityEV(s, f), status: s.blocked ? 'BLOCKED' : bookings.some(b => b.slotId === s.id && overlaps(b, w.startAt, w.endAt)) ? 'RESERVED' : priorityEV(s, f) && !vip ? 'VIP_ONLY' : 'AVAILABLE' })));
   });
-  app.post('/api/bookings', auth('DRIVER'), async (req, res) => {
+  app.post('/api/bookings', auth('DRIVER'), checkout.guard, async (req, res) => {
     const body = z.object({ slotId: z.string().max(64), vehicle: z.string().trim().min(4).max(30), startAt: z.string(), endAt: z.string(), payment: paymentSchema }).parse(req.body);
     const w = parseWindow(body);
     if (Date.parse(w.startAt) < Date.now() - 60000) fail(400, 'Choose a start time in the future.');
@@ -180,8 +187,8 @@ export function createApp(store, { secret, demoMode = true, photoDirectory = def
       const quote = parkingQuote(f, await tx.get('users', f.operatorId), await tx.all('pricingRules'), w, slot.vehicleType, benefits);
       const { baseTotal, convenienceFee, total, discountAmount } = quote;
       const id = `PE-${randomUUID().slice(0, 8).toUpperCase()}`;
-      await recordPayment(tx, { payment: body.payment, userId: req.user.id, purpose: 'BOOKING', amount: total, bookingId: id });
-      return tx.insert('bookings', { id, userId: req.user.id, facilityId: f.id, slotId: slot.id, vehicle: body.vehicle.toUpperCase(), startAt: w.startAt, endAt: w.endAt, total, baseTotal, convenienceFee, discountAmount, pricingSnapshot: JSON.stringify(quote.segments), membershipTier: benefits.tier, status: 'CONFIRMED', paymentStatus: 'SIMULATED', createdAt: new Date().toISOString(), checkedInAt: null, checkedOutAt: null });
+      await recordPayment(tx, { req, payment: body.payment, userId: req.user.id, purpose: 'BOOKING', amount: total, bookingId: id });
+      return tx.insert('bookings', { id, userId: req.user.id, facilityId: f.id, slotId: slot.id, vehicle: body.vehicle.toUpperCase(), startAt: w.startAt, endAt: w.endAt, total, baseTotal, convenienceFee, discountAmount, pricingSnapshot: JSON.stringify(quote.segments), membershipTier: benefits.tier, status: 'CONFIRMED', paymentStatus: gateway ? 'RAZORPAY_PAID' : 'SIMULATED', createdAt: new Date().toISOString(), checkedInAt: null, checkedOutAt: null });
     });
     res.status(201).json((await hydrate([booking]))[0]);
   });
@@ -190,7 +197,7 @@ export function createApp(store, { secret, demoMode = true, photoDirectory = def
     const bookings = (await store.all('bookings')).filter(b => req.user.role === 'ADMIN' || (req.user.role === 'OPERATOR' ? facilities.some(f => f.id === b.facilityId && f.operatorId === req.user.id) : b.userId === req.user.id));
     res.json(await hydrate(bookings.sort((a, b) => b.createdAt.localeCompare(a.createdAt))));
   });
-  app.post('/api/bookings/:id/extend', auth('DRIVER', 'ADMIN'), async (req, res) => {
+  app.post('/api/bookings/:id/extend', auth('DRIVER', 'ADMIN'), checkout.guard, async (req, res) => {
     const body = z.object({ hours: z.number().min(0.25).max(12), expectedEndAt: z.iso.datetime({ offset: true }), payment: paymentSchema }).parse(req.body);
     const current = await store.get('bookings', req.params.id);
     if (!current) fail(404, 'Booking not found.');
@@ -211,7 +218,7 @@ export function createApp(store, { secret, demoMode = true, photoDirectory = def
       const convenienceFee = Number(booking.convenienceFee || 0);
       const total = money((Number(booking.total) - convenienceFee) * (originalHours + body.hours) / originalHours + convenienceFee);
       const baseTotal = money(Number(booking.baseTotal ?? booking.total) * (originalHours + body.hours) / originalHours);
-      await recordPayment(tx, { payment: body.payment, userId: req.user.id, purpose: 'EXTENSION', amount: money(total - Number(booking.total)), bookingId: booking.id });
+      await recordPayment(tx, { req, payment: body.payment, userId: req.user.id, purpose: 'EXTENSION', amount: money(total - Number(booking.total)), bookingId: booking.id });
       return tx.update('bookings', booking.id, { endAt, total, baseTotal, discountAmount: money(baseTotal - (total - convenienceFee)) });
     });
     res.json((await hydrate([result]))[0]);
@@ -231,11 +238,32 @@ export function createApp(store, { secret, demoMode = true, photoDirectory = def
       if (action === 'cancel' && req.user.role !== 'ADMIN' && Date.now() > Date.parse(cancellationDeadline(booking))) fail(409, `Free cancellation closed at ${cancellationDeadline(booking)}. ${booking.membershipTier === 'PREMIUM' ? 'VIP cancellation closes 30 minutes' : 'Standard cancellation closes two hours'} before arrival. Contact support for help.`);
       if (action === 'check-in' && !demoMode && (Date.now() < Date.parse(booking.startAt) - 15 * 60000 || Date.now() >= Date.parse(booking.endAt))) fail(400, 'Check-in opens 15 minutes before your booking and closes at its end.');
       const patch = { status: action === 'cancel' ? 'CANCELLED' : action === 'check-in' ? 'ACTIVE' : 'COMPLETED' };
-      if (action === 'cancel') { patch.cancelledAt = new Date().toISOString(); patch.paymentStatus = 'VOIDED'; for (const payment of (await tx.all('payments')).filter(p => p.bookingId === booking.id)) await tx.update('payments', payment.id, { status: 'SIMULATED_VOIDED' }); }
+      if (action === 'cancel') {
+        patch.cancelledAt = new Date().toISOString();
+        patch.paymentStatus = 'VOIDED';
+        const orders = (await tx.all('paymentOrders')).filter(order => order.bookingId === booking.id && order.status === 'FULFILLED');
+        for (const order of orders) {
+          await tx.update('paymentOrders', order.id, { status: 'REFUND_REVIEW' });
+          await tx.update('payments', order.paymentId, { status: 'REFUND_REVIEW' });
+          patch.paymentStatus = 'REFUND_REVIEW';
+        }
+        for (const payment of (await tx.all('payments')).filter(p => p.bookingId === booking.id && p.status === 'SIMULATED_PAID')) {
+          await tx.update('payments', payment.id, { status: 'SIMULATED_VOIDED' });
+        }
+      }
       if (action === 'check-in') patch.checkedInAt = new Date().toISOString();
       if (action === 'check-out') patch.checkedOutAt = new Date().toISOString();
       return tx.update('bookings', booking.id, patch);
     });
+    if (action === 'cancel' && result.paymentStatus === 'REFUND_REVIEW') {
+      const orders = (await store.all('paymentOrders')).filter(order => order.bookingId === result.id && order.status === 'REFUND_REVIEW');
+      for (const order of orders) await checkout.refund(order);
+      const settled = (await store.all('paymentOrders')).filter(order => order.bookingId === result.id);
+      const status = settled.every(order => order.status === 'REFUNDED') ? 'REFUNDED'
+        : settled.some(order => order.status === 'REFUND_REVIEW') ? 'REFUND_REVIEW' : 'REFUND_REQUESTED';
+      const updated = await store.transaction({ table: 'facilities', id: result.facilityId }, tx => tx.update('bookings', result.id, { paymentStatus: status }));
+      return res.json((await hydrate([updated]))[0]);
+    }
     res.json((await hydrate([result]))[0]);
   });
   app.get('/api/manage/facilities', auth('OPERATOR', 'ADMIN'), async (req, res) => res.json((await store.all('facilities')).filter(f => req.user.role === 'ADMIN' || f.operatorId === req.user.id)));
@@ -306,10 +334,11 @@ export function createApp(store, { secret, demoMode = true, photoDirectory = def
   });
   app.get('/api/admin/users', auth('ADMIN'), async (req, res) => res.json((await store.all('users')).map(publicUser)));
   managementRoutes(app, { store, auth, hydrate, fail });
-  operatorProRoutes(app, { store, auth, hydrate, fail, demoMode });
+  operatorProRoutes(app, { store, auth, hydrate, fail, demoMode, checkout, gateway });
   driverToolsRoutes(app, { store, auth, hydrate, fail });
   app.use('/api', (req, res) => res.status(404).json({ error: 'Endpoint not found.' }));
-  app.use((e, req, res, next) => {
+  app.use(async (e, req, res, next) => {
+    try { if (await checkout.handleError(e, req, res)) return; } catch (error) { e = error; }
     if (e instanceof z.ZodError) return res.status(400).json({ error: e.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') });
     if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'This record already exists.' });
     if (!e.status || e.status >= 500) console.error(e);

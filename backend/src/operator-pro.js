@@ -9,22 +9,22 @@ const ruleSchema = z.object({ facilityId: z.string().max(64), name: z.string().t
 const minutes = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
 const clock = value => `${String(Math.floor(value / 60)).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`;
 const publicRule = r => ({ ...r, days: JSON.parse(r.days), startTime: clock(Number(r.startMinute)), endTime: clock(Number(r.endMinute)), enabled: !!r.enabled, rate: Number(r.rate) });
-export function operatorProRoutes(app, { store, auth, fail, demoMode, hydrate }) {
+export function operatorProRoutes(app, { store, auth, fail, demoMode, hydrate, checkout, gateway }) {
   const requirePro = user => { if (operatorMembership(user).tier !== 'PRO') fail(403, 'An active Operator Pro membership is required for this feature.'); };
   app.get('/api/operator/pro', auth('OPERATOR'), async (req, res) => {
     const receipts = (await store.all('payments')).filter(p => p.userId === req.user.id && p.purpose === 'OPERATOR_PRO').sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
-    res.json({ membership: operatorMembership(req.user), receipts, payments: 'SIMULATED' });
+    res.json({ membership: operatorMembership(req.user), receipts, payments: gateway ? 'RAZORPAY' : 'SIMULATED' });
   });
-  app.post('/api/operator/pro/activate', auth('OPERATOR'), async (req, res) => {
-    if (!demoMode) fail(403, 'Operator Pro checkout is available only in the college demo until a payment provider is configured.');
+  app.post('/api/operator/pro/activate', auth('OPERATOR'), checkout.guard, async (req, res) => {
+    if (!demoMode && !gateway) fail(403, 'Operator Pro checkout is available only in the college demo until a payment provider is configured.');
     const payment = paymentSchema.parse(req.body.payment);
     const user = await store.transaction({ table: 'users', id: req.user.id }, async tx => {
       const current = await tx.get('users', req.user.id);
       if (operatorMembership(current).tier === 'PRO') fail(409, 'Your Operator Pro membership is already active.');
-      await recordPayment(tx, { payment, userId: current.id, purpose: 'OPERATOR_PRO', amount: OPERATOR_PRO_PRICE });
+      await recordPayment(tx, { req, payment, userId: current.id, purpose: 'OPERATOR_PRO', amount: OPERATOR_PRO_PRICE });
       return tx.update('users', current.id, { operatorTier: 'PRO', operatorExpiresAt: nextBillingMonth() });
     });
-    res.json({ user: publicUser(user), membership: operatorMembership(user), payment: 'SIMULATED', price: OPERATOR_PRO_PRICE });
+    res.json({ user: publicUser(user), membership: operatorMembership(user), payment: gateway ? 'RAZORPAY' : 'SIMULATED', price: OPERATOR_PRO_PRICE });
   });
   app.get('/api/operator/pro/analytics', auth('OPERATOR'), async (req, res) => {
     requirePro(req.user); const { bookings, ...analytics } = await operatorAnalytics(store, req.user.id, req.query); res.json(analytics);

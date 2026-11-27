@@ -1,6 +1,6 @@
 # ParkEase
 
-A college parking-management project using Next.js/React, Tailwind CSS, Node.js/Express REST APIs, MySQL, and Leaflet/OpenStreetMap. The default local adapter persists data in `backend/data/demo.json`, so the project can run without a MySQL installation. Payments and gate operations are simulated.
+A college parking-management project using Next.js/React, Tailwind CSS, Node.js/Express REST APIs, MySQL, and Leaflet/OpenStreetMap. The default local adapter persists data in `backend/data/demo.json`, so the project can run without a MySQL installation. The checkout supports Razorpay Test Mode and a local simulator. Gate operations are simulated.
 
 ## Run locally
 
@@ -14,6 +14,24 @@ npm run dev
 Open http://127.0.0.1:3000. The Express API listens at http://127.0.0.1:5001; Next.js forwards `/api/*` requests to it. `API_URL` can override the backend destination. `npm run dev` starts both applications with file watching.
 
 The demo adapter preserves users, facilities, bays, bookings, memberships, receipts, support requests, EV watches, and account audits. Missing demo locations are merged without resetting existing bookings, rates, or listing status. Keep `backend/data/` private; it is ignored by Git. Without an explicit `JWT_SECRET`, demo sessions use a randomly generated signing key stored locally at `backend/data/session.key`, so development-server restarts do not sign everyone out. MySQL mode still requires an explicit `JWT_SECRET`.
+
+## Razorpay Test Mode checkout
+
+1. Generate Test Mode API keys in the [Razorpay Dashboard](https://dashboard.razorpay.com/) and enable automatic capture.
+2. Copy `backend/.env.example` to `backend/.env` if needed. Keep your existing settings and add:
+
+   ```dotenv
+   PAYMENT_PROVIDER=razorpay
+   RAZORPAY_KEY_ID=rzp_test_your_key_id
+   RAZORPAY_KEY_SECRET=your_test_key_secret
+   ```
+
+3. In MySQL mode, run `npm run db:setup` to add the order ledger. Restart `npm run dev`.
+4. Open checkout from a booking, an extension, Premium VIP, or Operator Pro. Use the [Razorpay test payment instructions](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps/#2-test-integration).
+
+Keep the secret in the backend environment. Test keys allow a hosted checkout demonstration without charging real money. Set `PAYMENT_PROVIDER=demo` to use ParkEase's original offline simulator.
+
+If Razorpay accepts a payment and verification is interrupted, reopen the same checkout in the same tab and choose **Retry payment verification**. If that callback is lost, use the Razorpay Dashboard to review the payment. Eligible cancellations and availability conflicts initiate test refunds. Review pending or uncertain refunds in the Dashboard before retrying manually.
 
 ## MySQL setup
 

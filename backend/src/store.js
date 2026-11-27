@@ -6,7 +6,7 @@ import { seedData } from './seed.js';
 import { extraFacilities, makeSlots } from './catalog.js';
 import { varyDemoCapacity } from './capacity.js';
 
-const tables = new Set(['users', 'facilities', 'slots', 'bookings', 'evAlerts', 'supportTickets', 'payments', 'auditLogs', 'pricingRules', 'notificationReads', 'parkingNotes']);
+const tables = new Set(['users', 'facilities', 'slots', 'bookings', 'evAlerts', 'supportTickets', 'payments', 'auditLogs', 'pricingRules', 'notificationReads', 'parkingNotes', 'paymentOrders']);
 const checkTable = name => { if (!tables.has(name)) throw new Error('Unknown table'); return name; };
 export async function createStore({ driver = 'demo', file = null, mysqlConfig = {} } = {}) {
   if (file instanceof URL) file = fileURLToPath(file);
@@ -14,6 +14,7 @@ export async function createStore({ driver = 'demo', file = null, mysqlConfig = 
     const pool = mysql.createPool({ host: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 3306), user: process.env.DB_USER || 'root', password: process.env.DB_PASSWORD || '', database: process.env.DB_NAME || 'parkease', connectionLimit: 10, decimalNumbers: true, ...mysqlConfig });
     await pool.query('SELECT 1');
     const repo = conn => ({
+      async lock(table, id) { return (await conn.execute(`SELECT * FROM \`${checkTable(table)}\` WHERE id = ? FOR UPDATE`, [id]))[0][0]; },
       async all(table) { return (await conn.query(`SELECT * FROM \`${checkTable(table)}\``))[0]; },
       async get(table, id) { return (await conn.execute(`SELECT * FROM \`${checkTable(table)}\` WHERE id = ?`, [id]))[0][0]; },
       async insert(table, row) { const keys = Object.keys(row); await conn.execute(`INSERT INTO \`${checkTable(table)}\` (${keys.map(k => `\`${k}\``).join(',')}) VALUES (${keys.map(() => '?').join(',')})`, Object.values(row)); return row; },
@@ -31,6 +32,7 @@ export async function createStore({ driver = 'demo', file = null, mysqlConfig = 
   data.pricingRules ||= [];
   data.notificationReads ||= [];
   data.parkingNotes ||= [];
+  data.paymentOrders ||= [];
   // Add new demo locations without overwriting existing facility states or bookings.
   if (data.users.some(u => u.id === 'operator-demo')) {
     for (const f of extraFacilities) if (!data.facilities.some(existing => existing.id === f.id)) data.facilities.push(structuredClone(f));
@@ -40,6 +42,7 @@ export async function createStore({ driver = 'demo', file = null, mysqlConfig = 
   const persist = async () => { if (file) { await mkdir(dirname(file), { recursive: true }); await writeFile(`${file}.tmp`, JSON.stringify(data, null, 2)); await rename(`${file}.tmp`, file); } };
   await persist();
   const repo = {
+    async lock(table, id) { return this.get(table, id); },
     async all(table) { return structuredClone(data[checkTable(table)]); },
     async get(table, id) { return structuredClone(data[checkTable(table)].find(r => r.id === id)); },
     async insert(table, row) { data[checkTable(table)].push(structuredClone(row)); return structuredClone(row); },

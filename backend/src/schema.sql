@@ -73,3 +73,10 @@ CREATE TABLE IF NOT EXISTS parkingNotes (
   floor VARCHAR(60) NOT NULL DEFAULT '', landmark VARCHAR(200) NOT NULL DEFAULT '', updatedAt VARCHAR(30) NOT NULL,
   FOREIGN KEY (id) REFERENCES bookings(id), FOREIGN KEY (userId) REFERENCES users(id)
 ) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS paymentOrders (
+  id VARCHAR(64) PRIMARY KEY, userId VARCHAR(64) NOT NULL, purpose VARCHAR(20) NOT NULL,
+  amount INT NOT NULL, contextHash CHAR(64) NOT NULL, status VARCHAR(24) NOT NULL,
+  paymentId VARCHAR(64) UNIQUE, bookingId VARCHAR(64), createdAt VARCHAR(30) NOT NULL,
+  FOREIGN KEY (userId) REFERENCES users(id), INDEX payment_order_booking(bookingId)
+) ENGINE=InnoDB;

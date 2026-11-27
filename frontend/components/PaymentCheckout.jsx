@@ -1,9 +1,10 @@
 'use client';
-import { useState } from 'react';
+import RazorpayCheckout from './RazorpayCheckout';
+import { useEffect, useState } from 'react';
 import { ArrowRight, Check, CreditCard, LoaderCircle, ShieldCheck, Smartphone } from 'lucide-react';
 import { paymentErrors, TEST_PAYMENT_DETAILS } from '../../shared/payment-validation.mjs';
 const money = n => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 }).format(n);
-export default function PaymentCheckout({ amount, title = 'Complete your payment', description, onPay, onCancel, embedded = false }) {
+function DemoCheckout({ amount, title = 'Complete your payment', description, onPay, onCancel, embedded = false }) {
   const [method, setMethod] = useState('UPI'), [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [details, setDetails] = useState({ upi: '', number: '', holder: '', expiry: '', cvv: '' }), [touched, setTouched] = useState({});
   const errors = paymentErrors(method, details), valid = Object.keys(errors).length === 0;
@@ -34,4 +35,23 @@ export default function PaymentCheckout({ amount, title = 'Complete your payment
       <div className="checkout-secondary"><button type="button" disabled={busy} onClick={onCancel}>Back to review</button><button type="button" disabled={busy} onClick={() => pay('FAILED')}>Test a failed payment</button></div>
     </form>
   </section>;
+}
+
+export default function PaymentCheckout(props) {
+  const { api, onCancel } = props;
+  const [config, setConfig] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    api('/payments/config').then(value => { if (active) setConfig(value); })
+      .catch(err => { if (active) setError(err.message); });
+    return () => { active = false; };
+  }, [api]);
+  if (error || config?.ready === false) return <section className="payment-checkout">
+    <h2 id={props.embedded ? undefined : 'dialog-title'}>Payment unavailable</h2>
+    <p className="checkout-error" role="alert">{error || 'Razorpay Test Mode keys need to be configured on the server.'}</p>
+    <button className="btn" onClick={onCancel}>Back to review</button>
+  </section>;
+  if (!config) return <p role="status">Loading checkout…</p>;
+  return config.provider === 'razorpay' ? <RazorpayCheckout {...props} /> : <DemoCheckout {...props} />;
 }
